@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from brief import render_markdown, render_text
-from coingecko import CoinGecko, CoinGeckoError, MockCoinGecko
+from coingecko import (CoinGecko, CoinGeckoError, ConnectorCoinGecko,
+                       MockCoinGecko)
 from scout import DEFAULT_RULES, screen_pools
 from solana import DEFAULT_RPC_URL, cross_check
 
@@ -31,6 +32,10 @@ def parse_args(argv=None):
     ap.add_argument("--mock", action="store_true",
                     help="run on built-in fixture data (no API key, "
                          "no network, deterministic)")
+    ap.add_argument("--via-connector", action="store_true",
+                    help="live run through the Muse custom.coingecko "
+                         "connector helper (key in Secure Vault) instead "
+                         "of the COINGECKO_API_KEY env var")
     ap.add_argument("--limit", type=int, default=50,
                     help="how many newest pools to screen (default 50)")
     ap.add_argument("--out-dir", default="output",
@@ -61,7 +66,7 @@ def run(args):
                        "mock fixtures (--mock; deterministic, no key). "
                        "Live mode reads the same fields from the real API.")
     else:
-        client = CoinGecko()
+        client = ConnectorCoinGecko() if args.via_connector else CoinGecko()
         now = datetime.now(timezone.utc)
         source_note = (f"CoinGecko onchain API, newest Solana pools "
                        f"(auth: {client.auth_mode}), fetched "
@@ -69,11 +74,22 @@ def run(args):
 
     pools = client.new_pools(limit=args.limit)
     screened = []
+    security_cache = {}
     for pool in pools:
-        security = client.token_security(pool["base_mint"]) \
-            if pool.get("base_mint") else {
-                "mint": "", "mint_authority": None, "freeze_authority": None,
-                "top10_holder_pct": None, "holder_count": None}
+        mint = pool.get("base_mint") or ""
+        if mint and mint not in security_cache:
+            try:
+                security_cache[mint] = client.token_security(mint)
+            except CoinGeckoError:
+                # One token's lookup failing must not kill the run; the
+                # scout rejects unknown concentration as unverified.
+                security_cache[mint] = {
+                    "mint": mint, "mint_authority": None,
+                    "freeze_authority": None, "top10_holder_pct": None,
+                    "holder_count": None}
+        security = security_cache.get(mint) or {
+            "mint": "", "mint_authority": None, "freeze_authority": None,
+            "top10_holder_pct": None, "holder_count": None}
         screened.append((pool, security))
 
     rules = {

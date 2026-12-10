@@ -74,6 +74,26 @@ def _i(value, default=0):
         return default
 
 
+def _authority(value):
+    """Normalize a CoinGecko authority flag.
+
+    The live onchain API reports mint/freeze authority as the strings
+    "yes" (authority still live) / "no" (revoked), not as an address or
+    null (verified against the Analyst API, Dec 2026). Downstream code
+    treats None as revoked and any truthy value as live, so map "no" to
+    None and "yes" to the sentinel "live". An actual address (if the API
+    ever sends one) passes through unchanged.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in ("", "no", "none", "null", "false"):
+        return None
+    if text.lower() in ("yes", "true"):
+        return "live"
+    return text
+
+
 def parse_iso(ts):
     """Parse an ISO-8601 timestamp into an aware UTC datetime (or None)."""
     if not ts:
@@ -137,16 +157,27 @@ class CoinGecko:
 
     # -- pools -------------------------------------------------------------
     def new_pools(self, network=NETWORK, limit=50):
-        """Newest pools on the network, normalized to plain dicts."""
-        payload = self._get(
-            EP_NEW_POOLS.format(network=network),
-            params={"include": "base_token,dex", "page": 1},
-        )
-        included = {item.get("id"): item for item in payload.get("included", [])}
+        """Newest pools on the network, normalized to plain dicts.
+
+        The API serves 20 pools per page; page through until `limit`
+        pools are collected or a short page says the list is exhausted.
+        """
         pools = []
-        for item in payload.get("data", [])[:limit]:
-            pools.append(self._normalize_pool(item, included))
-        return pools
+        page = 1
+        while len(pools) < limit:
+            payload = self._get(
+                EP_NEW_POOLS.format(network=network),
+                params={"include": "base_token,dex", "page": page},
+            )
+            included = {item.get("id"): item
+                        for item in payload.get("included", [])}
+            batch = payload.get("data", [])
+            for item in batch:
+                pools.append(self._normalize_pool(item, included))
+            if len(batch) < 20:
+                break
+            page += 1
+        return pools[:limit]
 
     @staticmethod
     def _normalize_pool(item, included):
@@ -192,34 +223,104 @@ class CoinGecko:
         """
         info = self._get(EP_TOKEN_INFO.format(network=network, address=mint))
         attrs = (info.get("data") or {}).get("attributes") or {}
+        holders = attrs.get("holders") if isinstance(attrs.get("holders"), dict) else {}
         result = {
             "mint": mint,
             "symbol": attrs.get("symbol"),
-            "mint_authority": attrs.get("mint_authority"),
-            "freeze_authority": attrs.get("freeze_authority"),
+            "mint_authority": _authority(attrs.get("mint_authority")),
+            "freeze_authority": _authority(attrs.get("freeze_authority")),
             "top10_holder_pct": None,
-            "holder_count": _i(attrs.get("holders"), default=None)
-            if isinstance(attrs.get("holders"), (int, float)) else None,
+            # holders is {"count": int|None, "distribution_percentage":
+            # {...}|None}; count is reported even when the distribution
+            # is not yet computed for a fresh token.
+            "holder_count": _i(holders.get("count"), default=None)
+            if holders.get("count") is not None else None,
         }
-        # Holder concentration: prefer an explicit percentage if present,
-        # otherwise sum the top-holders list.
-        holders = attrs.get("holders") if isinstance(attrs.get("holders"), dict) else {}
-        if holders.get("distribution_percentage"):
-            dist = holders["distribution_percentage"]
+        # Holder concentration: prefer the distribution percentage
+        # (top_10 arrives as a string like "42.9194"), otherwise sum the
+        # top-holders list.
+        dist = holders.get("distribution_percentage")
+        if isinstance(dist, dict) and dist.get("top_10") is not None:
             result["top10_holder_pct"] = _f(dist.get("top_10"), default=None)
-            result["holder_count"] = _i(holders.get("count"), default=None)
         if result["top10_holder_pct"] is None:
             try:
                 top = self._get(
                     EP_TOKEN_TOP_HOLDERS.format(network=network, address=mint))
-                rows = top.get("data") or []
-                pcts = [_f((r.get("attributes") or {}).get("percentage"))
-                        for r in rows[:10]]
+                # Live shape: data is an object whose attributes.holders
+                # is the list (verified Dec 2026); some tokens return
+                # data as a bare empty list instead. Handle both.
+                data = top.get("data")
+                if isinstance(data, dict):
+                    rows = (data.get("attributes") or {}).get("holders") or []
+                elif isinstance(data, list):
+                    rows = data
+                else:
+                    rows = []
+                pcts = []
+                for row in rows[:10]:
+                    attrs = row.get("attributes") or row
+                    pct = None
+                    for field in ("percentage", "share_percentage", "pct"):
+                        if attrs.get(field) is not None:
+                            pct = _f(attrs.get(field), default=None)
+                            break
+                    if pct is not None:
+                        pcts.append(pct)
                 if pcts:
                     result["top10_holder_pct"] = round(sum(pcts), 2)
             except CoinGeckoError:
                 pass  # concentration unknown; scout treats None as "unverified"
         return result
+
+
+# ---------------------------------------------------------------------------
+# Connector client: same live data, key held by Muse's Secure Vault
+# ---------------------------------------------------------------------------
+# Optional mode for running inside Muse, where the Analyst key is stored
+# as the custom.coingecko connector credential and is not readable as an
+# env var. Requests shell out to the connector helper, which carries a
+# surrogate the runtime swaps for the real key. Judges and other users
+# don't need this: plain COINGECKO_API_KEY mode above is the default.
+DEFAULT_CONNECTOR_HELPER = os.path.expanduser(
+    "~/workspace/custom-connectors/custom.coingecko/bin/cg.py")
+
+
+class ConnectorCoinGecko(CoinGecko):
+    """Live client routed through the custom.coingecko connector helper."""
+
+    def __init__(self, helper_path=None):
+        self.helper_path = (helper_path
+                            or os.environ.get("CG_CONNECTOR_HELPER")
+                            or DEFAULT_CONNECTOR_HELPER)
+        self.api_key = ""
+        self.plan = "analyst (via connector)"
+        self.auth_mode = "Analyst key via custom.coingecko connector"
+        self.base_url = PRO_BASE_URL
+        self._auth_header = {}
+
+    def _get(self, path, params=None):
+        import json
+        import subprocess
+
+        cmd = ["python3", self.helper_path, "get", "/api/v3" + path]
+        for key, value in (params or {}).items():
+            cmd += ["--query", f"{key}={value}"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CoinGeckoError(
+                f"connector helper failed to run ({self.helper_path}): {exc}"
+            ) from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:300]
+            raise CoinGeckoError(
+                f"CoinGecko via connector failed for {path}: {detail}")
+        try:
+            return json.loads(proc.stdout)
+        except ValueError as exc:
+            raise CoinGeckoError(
+                f"connector helper returned non-JSON for {path}") from exc
 
 
 # ---------------------------------------------------------------------------

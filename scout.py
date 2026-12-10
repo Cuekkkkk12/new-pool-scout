@@ -92,13 +92,15 @@ def screen_pool(pool, security, rules, now):
             f"(minimum ${r['min_liquidity_usd']:,.0f})")
 
     if r["require_mint_revoked"] and security.get("mint_authority"):
+        who = security["mint_authority"]
+        detail = "" if who == "live" else f" ({who[:8]}…)"
         reasons.append(
-            "mint authority still live "
-            f"({security['mint_authority'][:8]}…) — supply can be inflated")
+            f"mint authority still live{detail} — supply can be inflated")
     if r["require_freeze_revoked"] and security.get("freeze_authority"):
+        who = security["freeze_authority"]
+        detail = "" if who == "live" else f" ({who[:8]}…)"
         reasons.append(
-            "freeze authority still live "
-            f"({security['freeze_authority'][:8]}…) — holder wallets can be frozen")
+            f"freeze authority still live{detail} — holder wallets can be frozen")
 
     top10 = security.get("top10_holder_pct")
     if top10 is None:

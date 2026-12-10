@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from datetime import timedelta
 
-from coingecko import MOCK_NOW, MockCoinGecko
+from coingecko import MOCK_NOW, CoinGecko, MockCoinGecko, _authority
 from scout import DEFAULT_RULES, rejection_summary, screen_pool, screen_pools
 from solana import b58decode, b58encode, parse_mint_account
 
@@ -175,6 +175,46 @@ def main():
         check("base58 rejects invalid chars", False)
     except ValueError:
         check("base58 rejects invalid chars", True)
+
+    # --- live payload mapping (shapes verified vs Analyst API) -------------
+    check("authority 'no' means revoked", _authority("no") is None)
+    check("authority 'yes' means live", _authority("yes") == "live")
+    check("authority None means revoked", _authority(None) is None)
+    check("authority address passes through",
+          _authority("AbC123") == "AbC123")
+
+    class StubCoinGecko(CoinGecko):
+        def __init__(self, payloads):
+            self.payloads = payloads
+
+        def _get(self, path, params=None):
+            for suffix, payload in self.payloads.items():
+                if path.endswith(suffix):
+                    return payload
+            raise AssertionError(f"unexpected path {path}")
+
+    fresh = StubCoinGecko({
+        "/info": {"data": {"attributes": {
+            "symbol": "NEW", "mint_authority": "no",
+            "freeze_authority": "yes",
+            "holders": {"count": 1234, "distribution_percentage": None}}}},
+        "/top_holders": {"data": []}})
+    sec = fresh.token_security("M" * 40)
+    check("fresh token: authorities mapped",
+          sec["mint_authority"] is None and sec["freeze_authority"] == "live",
+          str(sec))
+    check("fresh token: holder count kept without distribution",
+          sec["holder_count"] == 1234 and sec["top10_holder_pct"] is None,
+          str(sec))
+
+    mature = StubCoinGecko({"/info": {"data": {"attributes": {
+        "symbol": "OLD", "mint_authority": "yes", "freeze_authority": "yes",
+        "holders": {"count": 9641880, "distribution_percentage": {
+            "top_10": "42.9194", "11_20": "4.8577"}}}}}})
+    sec = mature.token_security("M" * 40)
+    check("mature token: top_10 string parsed",
+          sec["top10_holder_pct"] == 42.9194
+          and sec["holder_count"] == 9641880, str(sec))
 
     print()
     if FAILURES:
