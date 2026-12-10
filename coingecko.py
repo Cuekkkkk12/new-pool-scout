@@ -44,9 +44,15 @@ PUBLIC_BASE_URL = "https://api.coingecko.com/api/v3"
 
 NETWORK = "solana"
 
-# Newest pools on a network, sorted by creation time (the "megafilter" view
-# the Long Tail builder kit points at). Supports include=base_token,dex.
+# Newest pools on a network, sorted by creation time.
+# Supports include=base_token,dex.
 EP_NEW_POOLS = "/onchain/networks/{network}/new_pools"
+# Megafilter: server-side filtered pool discovery across networks
+# (Analyst plan and above). Verified live Dec 2026: the path is
+# /onchain/pools/megafilter with networks=solana — there is no
+# per-network variant. Filter params include pool_created_hour_min/max,
+# reserve_in_usd_min/max, h24_volume_usd_min/max, fdv_usd_min/max, sort.
+EP_MEGAFILTER = "/onchain/pools/megafilter"
 # Token detail incl. security fields (mint/freeze authority, holders).
 EP_TOKEN_INFO = "/onchain/networks/{network}/tokens/{address}/info"
 # Top holders of a token (concentration check).
@@ -92,6 +98,12 @@ def _authority(value):
     if text.lower() in ("yes", "true"):
         return "live"
     return text
+
+
+def _num(value):
+    """Format a numeric query param without a trailing '.0'."""
+    value = float(value)
+    return int(value) if value.is_integer() else value
 
 
 def parse_iso(ts):
@@ -169,6 +181,55 @@ class CoinGecko:
                 EP_NEW_POOLS.format(network=network),
                 params={"include": "base_token,dex", "page": page},
             )
+            included = {item.get("id"): item
+                        for item in payload.get("included", [])}
+            batch = payload.get("data", [])
+            for item in batch:
+                pools.append(self._normalize_pool(item, included))
+            if len(batch) < 20:
+                break
+            page += 1
+        return pools[:limit]
+
+    def megafilter_pools(self, network=NETWORK, limit=50, *,
+                         min_age_hours=1.0, max_age_hours=48.0,
+                         min_liquidity_usd=25_000.0,
+                         max_liquidity_usd=5_000_000.0,
+                         min_volume_24h_usd=7_500.0):
+        """Pools matching the scout's age/liquidity window, server-side.
+
+        Why not just new_pools? The newest Solana pools are minutes-old
+        launches: a live run screening the 40 newest rejected all 40
+        (under the 1h minimum age, thin liquidity, holder data not yet
+        computed). Megafilter pushes the age and liquidity window to
+        CoinGecko so screening starts from plausible candidates.
+
+        Discovery bounds vs rules: min_age/max_age/min_liquidity mirror
+        the screening rules. The extra bounds are discovery-only and
+        documented as such: reserve_in_usd_max caps out spoofed-token
+        pools quoting hundreds of millions in fake reserve (they crowd
+        out every reserve-sorted page otherwise), and the volume floor
+        is the rules' minimum volume/liquidity ratio applied to the
+        minimum liquidity. Sorting by reserve descending surfaces
+        calmer, deeper pools first; sorting by volume surfaces
+        wash-traded pools whose volume is 20-80x liquidity.
+
+        20 pools per page; page until `limit` collected or a short page.
+        """
+        pools = []
+        page = 1
+        while len(pools) < limit:
+            payload = self._get(EP_MEGAFILTER, params={
+                "networks": network,
+                "include": "base_token,dex",
+                "pool_created_hour_min": _num(min_age_hours),
+                "pool_created_hour_max": _num(max_age_hours),
+                "reserve_in_usd_min": _num(min_liquidity_usd),
+                "reserve_in_usd_max": _num(max_liquidity_usd),
+                "h24_volume_usd_min": _num(min_volume_24h_usd),
+                "sort": "reserve_in_usd_desc",
+                "page": page,
+            })
             included = {item.get("id"): item
                         for item in payload.get("included", [])}
             batch = payload.get("data", [])
@@ -301,21 +362,31 @@ class ConnectorCoinGecko(CoinGecko):
     def _get(self, path, params=None):
         import json
         import subprocess
+        import time
 
         cmd = ["python3", self.helper_path, "get", "/api/v3" + path]
         for key, value in (params or {}).items():
             cmd += ["--query", f"{key}={value}"]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CoinGeckoError(
-                f"connector helper failed to run ({self.helper_path}): {exc}"
-            ) from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:300]
-            raise CoinGeckoError(
-                f"CoinGecko via connector failed for {path}: {detail}")
+        # Each connector call can wait on a user approval card, and the
+        # helper's own HTTP timeout is 30s, so a slow approval surfaces
+        # as a timeout. Reads are safe to retry; do so twice.
+        proc = None
+        for attempt in range(3):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise CoinGeckoError(
+                    f"connector helper failed to run "
+                    f"({self.helper_path}): {exc}") from exc
+            if proc.returncode == 0:
+                break
+            detail = (proc.stderr or proc.stdout).strip()
+            if "timed out" not in detail or attempt == 2:
+                raise CoinGeckoError(
+                    f"CoinGecko via connector failed for {path}: "
+                    f"{detail[:300]}")
+            time.sleep(5)
         try:
             return json.loads(proc.stdout)
         except ValueError as exc:
@@ -440,6 +511,12 @@ class MockCoinGecko:
 
     def new_pools(self, network=NETWORK, limit=50):
         return [dict(p) for p in _MOCK_POOLS[:limit]]
+
+    def megafilter_pools(self, network=NETWORK, limit=50, **_filters):
+        # Fixtures already span the age/liquidity window (including
+        # pools the rules must reject), so mock discovery returns them
+        # unfiltered and the brief stays byte-identical.
+        return self.new_pools(network=network, limit=limit)
 
     def token_security(self, mint, network=NETWORK):
         base = _MOCK_SECURITY.get(mint, dict(

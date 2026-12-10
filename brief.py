@@ -11,6 +11,17 @@ from __future__ import annotations
 from scout import rejection_summary
 
 
+def _duplicate_symbols(passed):
+    """Symbols shared by >1 passing mint — impersonation/copycat risk."""
+    seen, dupes = set(), []
+    for v in passed:
+        symbol = v.pool.get("base_symbol") or "?"
+        if symbol in seen and symbol not in dupes:
+            dupes.append(symbol)
+        seen.add(symbol)
+    return dupes
+
+
 def _money(value):
     if value >= 1_000_000:
         return f"${value / 1_000_000:.2f}M"
@@ -20,7 +31,7 @@ def _money(value):
 
 
 def render_markdown(passed, rejected, *, generated_at, source_note,
-                    rules, cross_checks=None):
+                    rules, cross_checks=None, funnel=None):
     """Full Markdown brief. cross_checks: {mint: solana.cross_check result}."""
     cross_checks = cross_checks or {}
     total = len(passed) + len(rejected)
@@ -64,6 +75,22 @@ def render_markdown(passed, rejected, *, generated_at, source_note,
         lines.append(f"- Pool `{p['pool_address']}` · "
                      f"mint `{p['base_mint']}`")
         lines.append("")
+    dupes = _duplicate_symbols(passed)
+    if dupes:
+        lines += [f"> ⚠ Symbol(s) {', '.join(dupes)} appear on multiple "
+                  "distinct mints above. Same symbol ≠ same token — "
+                  "verify the mint address before trusting any of them.",
+                  ""]
+
+    if funnel:
+        lines += ["## Screening funnel", "",
+                  "How many pools survived each stage, in order. "
+                  "Token-security stages only include pools that passed "
+                  "the pool-level rules — the rest never cost a "
+                  "token-info API call.", "",
+                  "| Stage | Pools left |", "|---|---:|"]
+        lines += [f"| {stage} | {n} |" for stage, n in funnel]
+        lines.append("")
 
     lines += ["## Rejected, by reason", ""]
     summary = rejection_summary(rejected)
@@ -101,7 +128,7 @@ def render_markdown(passed, rejected, *, generated_at, source_note,
     return "\n".join(lines)
 
 
-def render_text(passed, rejected, *, generated_at, source_note):
+def render_text(passed, rejected, *, generated_at, source_note, funnel=None):
     """Compact plain-text brief for terminal / chat delivery."""
     total = len(passed) + len(rejected)
     lines = [
@@ -114,6 +141,10 @@ def render_text(passed, rejected, *, generated_at, source_note):
         lines.append(f"{rank}. {v.thesis()}")
     if not passed:
         lines.append("No pool passed every rule in this window.")
+    if funnel:
+        lines.append("")
+        lines.append("Funnel: " + " → ".join(
+            f"{stage} {n}" for stage, n in funnel))
     summary = rejection_summary(rejected)
     if summary:
         lines.append("")

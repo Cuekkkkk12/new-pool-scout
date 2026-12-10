@@ -11,7 +11,8 @@ import sys
 from datetime import timedelta
 
 from coingecko import MOCK_NOW, CoinGecko, MockCoinGecko, _authority
-from scout import DEFAULT_RULES, rejection_summary, screen_pool, screen_pools
+from scout import (DEFAULT_RULES, funnel_counts, rejection_summary,
+                   screen_pool, screen_pools)
 from solana import b58decode, b58encode, parse_mint_account
 
 FAILURES = []
@@ -215,6 +216,79 @@ def main():
     check("mature token: top_10 string parsed",
           sec["top10_holder_pct"] == 42.9194
           and sec["holder_count"] == 9641880, str(sec))
+
+    # --- megafilter discovery mapping --------------------------------------
+    calls = []
+
+    class MegaStub(CoinGecko):
+        def __init__(self):
+            pass
+
+        def _get(self, path, params=None):
+            calls.append((path, params))
+            return {"data": [{
+                "id": "solana_POOL1", "type": "pool",
+                "attributes": {
+                    "address": "POOL1", "name": "ABC / SOL",
+                    "pool_created_at": "2026-12-10T12:00:00Z",
+                    "reserve_in_usd": "123456.7",
+                    "volume_usd": {"h24": "50000"},
+                    "base_token_price_usd": "0.01",
+                    "price_change_percentage": {"h24": "3.5"},
+                    "transactions": {"h24": {"buys": 200, "sells": 180,
+                                             "buyers": 150, "sellers": 140}}},
+                "relationships": {
+                    "base_token": {"data": {"id": "solana_MINT1"}},
+                    "dex": {"data": {"id": "raydium"}}}}],
+                "included": [
+                    {"id": "solana_MINT1", "type": "token", "attributes": {
+                        "address": "MINT1", "name": "Abc", "symbol": "ABC"}},
+                    {"id": "raydium", "type": "dex", "attributes": {
+                        "name": "Raydium"}}]}
+
+    mega_pools = MegaStub().megafilter_pools(limit=60)
+    check("megafilter path is cross-network",
+          calls[0][0] == "/onchain/pools/megafilter", str(calls))
+    params = calls[0][1]
+    check("megafilter filters mirror the rules",
+          params["networks"] == "solana"
+          and params["pool_created_hour_min"] == 1
+          and params["pool_created_hour_max"] == 48
+          and params["reserve_in_usd_min"] == 25000
+          and params["reserve_in_usd_max"] == 5000000
+          and params["h24_volume_usd_min"] == 7500
+          and params["sort"] == "reserve_in_usd_desc", str(params))
+    check("megafilter pool normalized like new_pools",
+          len(mega_pools) == 1
+          and mega_pools[0]["base_mint"] == "MINT1"
+          and mega_pools[0]["dex"] == "Raydium"
+          and mega_pools[0]["liquidity_usd"] == 123456.7
+          and mega_pools[0]["buyers_24h"] == 150, str(mega_pools))
+    check("mock megafilter returns fixtures",
+          len(MockCoinGecko().megafilter_pools(limit=60)) == 9)
+
+    # --- pool-level prefilter (security not fetched yet) --------------------
+    check("prefilter: clean pool survives without security",
+          screen_pool(base_pool(), None, DEFAULT_RULES, MOCK_NOW).passed)
+    check("prefilter: thin pool rejected without security",
+          not screen_pool(base_pool(liquidity_usd=100), None,
+                          DEFAULT_RULES, MOCK_NOW).passed)
+
+    # --- funnel counts -------------------------------------------------------
+    funnel = funnel_counts(passed + rejected, DEFAULT_RULES, MOCK_NOW,
+                           discovered=11)
+    funnel_map = dict(funnel)
+    check("funnel starts at discovery",
+          funnel[0] == ("pools discovered (megafilter)", 11), str(funnel))
+    check("funnel unique tokens = screened",
+          funnel_map["unique tokens screened"] == 9, str(funnel))
+    check("funnel is non-increasing",
+          all(a >= b for (_, a), (_, b) in zip(funnel, funnel[1:])),
+          str(funnel))
+    check("funnel ends at pass count",
+          funnel[-1] == ("passed every rule", 3), str(funnel))
+    check("funnel age stage drops the 96h pool",
+          funnel_map["age 1–48h"] == 8, str(funnel))
 
     print()
     if FAILURES:

@@ -68,7 +68,15 @@ class Verdict:
 
 
 def screen_pool(pool, security, rules, now):
-    """Apply every rule to one pool. Returns a Verdict."""
+    """Apply every rule to one pool. Returns a Verdict.
+
+    ``security=None`` means token security has not been fetched yet:
+    only the pool-level rules (age, liquidity, volume ratio, trades)
+    are applied. That is the prefilter that decides which pools are
+    worth a token-info API call. A pool screened this way can only be
+    *rejected* for good; "passing" the prefilter is not a PASS — the
+    caller must fetch security and re-screen before reporting.
+    """
     r = {**DEFAULT_RULES, **(rules or {})}
     reasons = []
 
@@ -91,21 +99,23 @@ def screen_pool(pool, security, rules, now):
             f"thin liquidity: ${liq:,.0f} "
             f"(minimum ${r['min_liquidity_usd']:,.0f})")
 
-    if r["require_mint_revoked"] and security.get("mint_authority"):
+    if security is not None and r["require_mint_revoked"] \
+            and security.get("mint_authority"):
         who = security["mint_authority"]
         detail = "" if who == "live" else f" ({who[:8]}…)"
         reasons.append(
             f"mint authority still live{detail} — supply can be inflated")
-    if r["require_freeze_revoked"] and security.get("freeze_authority"):
+    if security is not None and r["require_freeze_revoked"] \
+            and security.get("freeze_authority"):
         who = security["freeze_authority"]
         detail = "" if who == "live" else f" ({who[:8]}…)"
         reasons.append(
             f"freeze authority still live{detail} — holder wallets can be frozen")
 
-    top10 = security.get("top10_holder_pct")
-    if top10 is None:
+    top10 = security.get("top10_holder_pct") if security else None
+    if security is not None and top10 is None:
         reasons.append("holder concentration unverified — top-10 share unknown")
-    elif top10 > r["max_top10_holder_pct"]:
+    elif top10 is not None and top10 > r["max_top10_holder_pct"]:
         reasons.append(
             f"holder concentration too high: top 10 hold {top10:.1f}% of supply "
             f"(cap {r['max_top10_holder_pct']:.0f}%)")
@@ -134,7 +144,7 @@ def screen_pool(pool, security, rules, now):
     verdict = Verdict(pool=pool, security=security, passed=not reasons,
                       reasons=reasons, age_hours=max(age_hours, 0.0),
                       volume_ratio=ratio)
-    if verdict.passed:
+    if verdict.passed and security is not None:
         verdict.highlights = [
             f"liquidity ${liq:,.0f}, volume {ratio:.1f}x liquidity",
             f"{tx:,} trades from {traders:,} distinct traders in 24h",
@@ -159,8 +169,8 @@ REASON_CATEGORIES = [
     ("mint authority live", "mint authority"),
     ("freeze authority live", "freeze authority"),
     ("thin liquidity", "thin liquidity"),
-    ("holder concentration", "holder concentration"),
     ("holder data unverified", "holder concentration unverified"),
+    ("holder concentration", "holder concentration"),
     ("suspicious volume (wash smell)", "suspicious volume"),
     ("dead pool (low volume)", "dead pool"),
     ("too new / too old", "too new"),
@@ -177,7 +187,77 @@ def rejection_summary(rejected):
         seen = set()
         for reason in verdict.reasons:
             for category, needle in REASON_CATEGORIES:
-                if needle in reason and category not in seen:
-                    counts[category] = counts.get(category, 0) + 1
-                    seen.add(category)
+                if needle in reason:
+                    # First matching category wins: "holder concentration
+                    # unverified" must not also count as concentration.
+                    if category not in seen:
+                        counts[category] = counts.get(category, 0) + 1
+                        seen.add(category)
+                    break
     return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def funnel_counts(verdicts, rules, now, discovered=None):
+    """Sequential funnel: how many pools survive each rule stage.
+
+    Returns [(stage, surviving_count), ...] in rule order. Stages are
+    cumulative — a pool counted at a stage passed every stage above it.
+    Token-security stages only count pools whose security was fetched
+    (pools killed by pool-level rules never cost a token-info call).
+    ``discovered`` optionally prepends the raw discovery count before
+    de-duplication by token mint.
+    """
+    r = {**DEFAULT_RULES, **(rules or {})}
+
+    def age_ok(v):
+        created = v.pool.get("created_at")
+        if created is None:
+            return False
+        age = (now - created).total_seconds() / 3600.0
+        return r["min_age_hours"] <= age <= r["max_age_hours"]
+
+    def liq_ok(v):
+        return (v.pool.get("liquidity_usd") or 0.0) >= r["min_liquidity_usd"]
+
+    def volume_ok(v):
+        return r["min_volume_ratio"] <= v.volume_ratio <= r["max_volume_ratio"]
+
+    def activity_ok(v):
+        p = v.pool
+        tx = (p.get("buys_24h") or 0) + (p.get("sells_24h") or 0)
+        traders = (p.get("buyers_24h") or 0) + (p.get("sellers_24h") or 0)
+        return tx >= r["min_tx_24h"] and traders >= r["min_unique_traders_24h"]
+
+    def authorities_ok(v):
+        s = v.security
+        return (s is not None
+                and not (r["require_mint_revoked"] and s.get("mint_authority"))
+                and not (r["require_freeze_revoked"]
+                         and s.get("freeze_authority")))
+
+    def holders_ok(v):
+        s = v.security
+        top10 = s.get("top10_holder_pct") if s else None
+        return top10 is not None and top10 <= r["max_top10_holder_pct"]
+
+    stages = [
+        (f"age {r['min_age_hours']:.0f}–{r['max_age_hours']:.0f}h", age_ok),
+        (f"liquidity ≥ ${r['min_liquidity_usd']:,.0f}", liq_ok),
+        (f"volume/liquidity {r['min_volume_ratio']:.1f}–"
+         f"{r['max_volume_ratio']:.0f}x", volume_ok),
+        (f"≥{r['min_tx_24h']} trades, "
+         f"≥{r['min_unique_traders_24h']} traders", activity_ok),
+        ("mint + freeze authority revoked", authorities_ok),
+        (f"top-10 holders known and ≤ {r['max_top10_holder_pct']:.0f}%",
+         holders_ok),
+    ]
+    funnel = []
+    if discovered is not None:
+        funnel.append(("pools discovered (megafilter)", discovered))
+    funnel.append(("unique tokens screened", len(verdicts)))
+    survivors = list(verdicts)
+    for label, predicate in stages:
+        survivors = [v for v in survivors if predicate(v)]
+        funnel.append((label, len(survivors)))
+    funnel.append(("passed every rule", sum(1 for v in verdicts if v.passed)))
+    return funnel

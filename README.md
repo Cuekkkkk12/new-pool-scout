@@ -82,14 +82,16 @@ Solana mainnet RPC ─────► solana.py ──────────�
 | `scout.py` | Transparent rules engine. Every verdict carries human-readable reasons with measured values vs thresholds. |
 | `solana.py` | Read-only on-chain verification: parses the SPL mint account and compares mint/freeze authority with CoinGecko's flags. No keys, no transactions. |
 | `brief.py` | Renders the daily brief (Markdown + plain text) with theses, rejection counts, rules, and sources. |
-| `main.py` | CLI: `--mock`, `--limit`, rule overrides, cross-check toggle. |
+| `main.py` | CLI: `--mock`, `--limit`, `--max-token-lookups`, rule overrides, cross-check toggle. Discovery, de-duplication, prefilter, funnel. |
 | `test_scout.py` | Self-tests: rule edge cases, mint parsing, base58, mock determinism. |
 
 ### CoinGecko data at work
 
-- **New pools** (`/onchain/networks/solana/new_pools`, the megafilter view
-  sorted by creation time): liquidity (`reserve_in_usd`), 24h volume,
-  price change, buy/sell counts and distinct buyers/sellers, pool age.
+- **Megafilter discovery** (`/onchain/pools/megafilter`,
+  `networks=solana`): server-side filtering by pool age
+  (`pool_created_hour_min/max`), reserve (`reserve_in_usd_min/max`) and
+  24h volume, sorted by reserve. Liquidity, volume, price change,
+  buy/sell counts and distinct buyers/sellers come back per pool.
 - **Token info** (`/onchain/networks/solana/tokens/{address}/info`):
   mint authority, freeze authority, holder count and distribution.
 - **Top holders** (`.../tokens/{address}/top_holders`): concentration
@@ -97,6 +99,54 @@ Solana mainnet RPC ─────► solana.py ──────────�
 
 Unknown data is never treated as safe: if holder concentration cannot be
 determined, the pool is rejected as *unverified*.
+
+### The screening funnel (why discovery is not "newest pools")
+
+The first live version screened the 40 newest Solana pools
+(`/onchain/networks/solana/new_pools`) and rejected **all 40**: the
+newest pools are minutes-old launches — under the 1h minimum age, thin
+liquidity, holder distribution not yet computed. Discovery now pushes
+the age/liquidity window to CoinGecko's megafilter so screening starts
+from plausible candidates:
+
+1. **Discover** — megafilter: Solana pools aged 1–48h, reserve
+   $25k–$5M, 24h volume ≥ $7.5k, sorted by reserve descending,
+   3 pages (60 pools). The $5M reserve cap and volume floor are
+   *discovery bounds*, not rules: without the cap, spoofed-token pools
+   quoting hundreds of millions in fake reserve fill every
+   reserve-sorted page; sorting by volume instead surfaces wash-traded
+   pools at 20–80x volume/liquidity. (Megafilter needs an Analyst plan
+   or above; on a Demo key the scout falls back to newest-pools
+   discovery and says so in the brief.)
+2. **De-duplicate** by token mint — one pool per token, deepest first.
+3. **Pool-level prefilter** — age, liquidity, volume/liquidity ratio,
+   trade/trader counts, all from the discovery payload. Only survivors
+   earn a token-info API call, which keeps a run at roughly
+   3 discovery calls + one call per surviving token (capped by
+   `--max-token-lookups`, default 40).
+4. **Token security** — mint/freeze authority revoked, top-10 holder
+   concentration known and ≤ 40%.
+5. **On-chain cross-check** of survivors against Solana RPC.
+
+Every live brief prints the funnel — how many pools survived each
+stage — so a zero-pass day shows exactly where candidates died instead
+of just saying "nothing passed". First megafilter run
+(2026-12-10 19:31 UTC, committed in `output/brief-2026-12-10.md`):
+
+```text
+pools discovered (megafilter) 60 → unique tokens screened 59
+→ age 1–48h 59 → liquidity ≥ $25,000 59
+→ volume/liquidity 0.3–12x 39 → ≥100 trades, ≥50 traders 26
+→ mint + freeze authority revoked 26
+→ top-10 holders known and ≤ 40% 4 → passed every rule 4
+```
+
+The binding constraint is holder data: 22 of 26 pool-level survivors
+had no holder distribution computed yet and were rejected as
+unverified. Authorities, by contrast, were revoked on every survivor.
+The brief also flags when passing pools share a symbol across distinct
+mints (that run: three different `AU79` mints) — same symbol is not
+the same token.
 
 ### Solana integration
 
