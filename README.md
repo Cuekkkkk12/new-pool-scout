@@ -63,6 +63,30 @@ too few trades/traders x1
 
 The Markdown brief adds per-pool detail, the rules applied, and sources.
 
+Configuration lives in environment variables — see
+[`.env.example`](.env.example) for the full list (`COINGECKO_API_KEY`,
+optional `COINGECKO_PLAN=demo`, optional `SOLANA_RPC_URL`). Copy it to
+`.env` or export the variables in your shell; never commit a real key.
+
+## Screenshots
+
+Live screening funnel — 60 pools discovered via CoinGecko megafilter,
+3 passed every rule (2026-12-11 run):
+
+![Screening funnel](docs/screenshots/funnel.png)
+
+The daily brief — passing pools with on-chain cross-check results:
+
+![Daily brief](docs/screenshots/daily-brief.png)
+
+The screening rules and rejection reasons:
+
+![Rules](docs/screenshots/rules.png)
+
+Reproducibility — mock mode and the self-test suite, no key required:
+
+![Reproducibility](docs/screenshots/reproducibility.png)
+
 ## How it works
 
 ```
@@ -194,3 +218,10 @@ Defaults (override with CLI flags, e.g. `--min-liquidity 50000`):
   "no obvious rug mechanics", not "good investment".
 - Mock fixture tokens/pools are fictional; the field shapes mirror the
   real API so live mode is a drop-in.
+
+## Attribution
+
+Pool discovery, liquidity/volume, token security flags, and holder data
+are provided by the [CoinGecko API](https://www.coingecko.com/en/api)
+(onchain endpoints). Data by CoinGecko. On-chain authority verification
+reads Solana mainnet directly via JSON-RPC `getAccountInfo`.
